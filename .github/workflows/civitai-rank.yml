@@ -1,0 +1,278 @@
+name: civitai-rank
+
+# 用途：GitHub Actions 的 runner 在境外，可直连 Civitai API。
+# 本机（国内）直连 github.com / raw.githubusercontent.com 已实测 200，
+# 所以「触发任务」和「取回结果」都不需要梯子——只有 civitai 本身需要。
+#
+# 首次运行：推送到仓库即自动触发（见 on.push）。之后可在 Actions 页面点 "Run workflow" 改参数。
+
+on:
+  workflow_dispatch:
+    inputs:
+      bases:
+        description: "底模关键词，逗号分隔（会自动模糊匹配 Civitai 的 BaseModel 枚举）"
+        required: false
+        default: "Illustrious,SDXL 1.0,Krea,PONY"
+      sorts:
+        description: "排序方式，逗号分隔"
+        required: false
+        default: "Most Downloaded,Top"
+      limit:
+        description: "每个组合最多抓多少个模型"
+        required: false
+        default: "40"
+      nsfw:
+        description: "是否包含 NSFW（true/false）"
+        required: false
+        default: "false"
+      since:
+        description: "只保留此日期之后有更新的文件（YYYY-MM-DD，留空=不过滤）"
+        required: false
+        default: ""
+  push:
+    paths:
+      - ".github/workflows/civitai-rank.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  rank:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch Civitai rankings
+        env:
+          BASES: ${{ inputs.bases || 'Illustrious,SDXL 1.0,Krea,PONY' }}
+          SORTS: ${{ inputs.sorts || 'Most Downloaded,Top' }}
+          LIMIT: ${{ inputs.limit || '40' }}
+          NSFW: ${{ inputs.nsfw || 'false' }}
+          SINCE: ${{ inputs.since || '' }}
+          CT_TOKEN: ${{ secrets.CIVITAI_TOKEN }}
+        run: |
+          set -e
+          mkdir -p data
+          python - <<'PYEOF'
+          import json, os, re, sys, time, urllib.parse, urllib.request, urllib.error
+
+          API   = "https://civitai.com/api/v1"
+          TOKEN = os.environ.get("CT_TOKEN", "").strip()
+          BASES = [b.strip() for b in os.environ["BASES"].split(",") if b.strip()]
+          SORTS = [s.strip() for s in os.environ["SORTS"].split(",") if s.strip()]
+          LIMIT = int(os.environ.get("LIMIT", "40"))
+          NSFW  = os.environ.get("NSFW", "false").lower() == "true"
+          SINCE = os.environ.get("SINCE", "").strip()
+          UA    = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131 Safari/537.36"
+
+          def get(url, tries=4):
+              last = None
+              for i in range(tries):
+                  try:
+                      req = urllib.request.Request(url, headers={
+                          "User-Agent": UA, "Accept": "application/json",
+                          **({"Authorization": f"Bearer {TOKEN}"} if TOKEN else {})})
+                      with urllib.request.urlopen(req, timeout=40) as r:
+                          return json.loads(r.read().decode("utf-8", "replace"))
+                  except urllib.error.HTTPError as e:
+                      last = e
+                      if e.code == 429:
+                          time.sleep(8 * (i + 1)); continue
+                      if e.code in (500, 502, 503, 504):
+                          time.sleep(4 * (i + 1)); continue
+                      print(f"    HTTP {e.code} {url[:90]}", file=sys.stderr)
+                      return None
+                  except Exception as e:
+                      last = e; time.sleep(3 * (i + 1))
+              print(f"    gave up: {last}", file=sys.stderr)
+              return None
+
+          # ---- 1. 取 Civitai 的 BaseModel 枚举，把用户写的关键词映射成官方值 ----
+          enums = []
+          c = get(f"{API}/const/enums")
+          if c:
+              enums = c.get("BaseModel") or []
+          print(f"Civitai BaseModel 枚举共 {len(enums)} 个")
+          print("  可用:", ", ".join(enums[:40]), "..." if len(enums) > 40 else "")
+
+          def resolve(kw):
+              """把 'Krea' 这类模糊词映射成枚举里的真实值"""
+              k = kw.strip().lower().replace(" ", "")
+              exact = [e for e in enums if e.lower().replace(" ", "") == k]
+              if exact:
+                  return exact
+              pref = [e for e in enums if e.lower().replace(" ", "").startswith(k)]
+              if pref:
+                  return sorted(pref, key=lambda x: len(x))
+              sub = [e for e in enums if k in e.lower().replace(" ", "")]
+              return sub
+
+          mapped = {}
+          for b in BASES:
+              hits = resolve(b)
+              mapped[b] = hits
+              print(f"  '{b}' -> {hits or '(无匹配，将按关键词搜索)'}")
+
+          # ---- 2. 抓取 ----
+          def norm(m, base_kw, sort_by):
+              mvs = m.get("modelVersions") or []
+              if not mvs:
+                  return None
+              mv = mvs[0]
+              files = [f for f in (mv.get("files") or [])
+                       if (f.get("type") or "").upper() in ("SAFETENSORS", "CKPT", "ONNX")]
+              if not files:
+                  files = mv.get("files") or []
+              big = max(files, key=lambda f: f.get("sizeKB") or 0) if files else {}
+              st = m.get("stats") or {}
+              vfiles = []
+              for f in (mv.get("files") or []):
+                  vfiles.append({
+                      "name": f.get("name"),
+                      "sizeMB": round((f.get("sizeKB") or 0) / 1024, 1),
+                      "type": f.get("type"),
+                      "primary": bool(f.get("primary")),
+                      "sha256": (f.get("hashes") or {}).get("SHA256"),
+                      "downloadUrl": f.get("downloadUrl"),
+                  })
+              return {
+                  "id": m.get("id"),
+                  "name": m.get("name"),
+                  "type": m.get("type"),
+                  "nsfw": bool(m.get("nsfw")),
+                  "creator": (m.get("creator") or {}).get("username"),
+                  "baseModel": mv.get("baseModel"),
+                  "version": mv.get("name"),
+                  "trainedWords": mv.get("trainedWords") or [],
+                  "downloads": st.get("downloadCount", 0),
+                  "likes": st.get("favoriteCount", 0),
+                  "thumbsUp": st.get("thumbsUpCount", 0),
+                  "ratings": st.get("ratingCount", 0),
+                  "rating": round(st.get("karmaRating", 0) or 0, 2),
+                  "sizeMB": round((big.get("sizeKB") or 0) / 1024, 1),
+                  "fileType": big.get("type"),
+                  "sha256": (big.get("hashes") or {}).get("SHA256"),
+                  "pageUrl": f"https://civitai.com/models/{m.get('id')}",
+                  "downloadUrl": big.get("downloadUrl"),
+                  "publishedAt": m.get("addedTs"),
+                  "updatedAt": mv.get("publishedAt"),
+                  "allFiles": vfiles,
+                  "queryBase": base_kw,
+                  "querySort": sort_by,
+              }
+
+          rows, seen = [], set()
+          for b in BASES:
+              enums_for = mapped.get(b) or []
+              for sort_by in SORTS:
+                  cursor, pages = "", 0
+                  collected = 0
+                  while collected < LIMIT and pages < 6:
+                      pages += 1
+                      q = {"type": "LoRA", "limit": "50", "sort": sort_by,
+                           "nsfw": "true" if NSFW else "false"}
+                      if enums_for:
+                          # Civitai 该参数在不同版本叫过 models / baseModels / architectures，
+                          # 多传几个无害（未知参数被忽略），保证任一版本生效
+                          joined = ",".join(enums_for)
+                          q["baseModels"] = joined
+                          q["models"] = joined
+                          q["architectures"] = joined
+                      else:
+                          q["search"] = b
+                      if cursor:
+                          q["cursor"] = cursor
+                      d = get(f"{API}/models?{urllib.parse.urlencode(q)}")
+                      if not d:
+                          break
+                      for m in (d.get("items") or []):
+                          mv0 = (m.get("modelVersions") or [{}])[0]
+                          mb = (mv0.get("baseModel") or "").lower()
+                          # 无枚举时（关键词搜索）本地再过滤一次底模
+                          if not enums_for and enums:
+                              if not any(e.lower() in mb or mb in e.lower() for e in enums_for) and b.lower() not in mb:
+                                  continue
+                          r = norm(m, b, sort_by)
+                          if not r:
+                              continue
+                          if SINCE and (r.get("updatedAt") or "")[:10] < SINCE:
+                              continue
+                          key = (r["id"], sort_by, b)
+                          if key in seen:
+                              continue
+                          seen.add(key)
+                          rows.append(r)
+                          collected += 1
+                          if collected >= LIMIT:
+                              break
+                      cursor = (d.get("meta") or {}).get("nextCursor") or ""
+                      if not cursor or not d.get("items"):
+                          break
+                  print(f"  [{b} / {sort_by}] 累计 {len(rows)}")
+                  time.sleep(1.5)
+
+          # ---- 3. 落盘 ----
+          with open("data/models.json", "w", encoding="utf-8") as f:
+              json.dump({"generatedAt": time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime()),
+                         "bases": BASES, "sorts": SORTS, "nsfw": NSFW, "since": SINCE,
+                         "resolvedBaseModels": mapped, "count": len(rows), "items": rows},
+                        f, ensure_ascii=False, indent=1)
+
+          def md_table(items):
+              out = ["| 模型 | 底模 | 版本 | 触发词 | 大小 | 下载 | 赞 | 评分 |",
+                     "|---|---|---|---|---|---|---|---|"]
+              for r in items:
+                  tw = ", ".join((r["trainedWords"] or [])[:4]) or "—"
+                  nm = (r["name"] or "").replace("|", "/")[:44]
+                  out.append(f"| [{nm}]({r['pageUrl']}) | {r['baseModel'] or '—'} | "
+                             f"{(r['version'] or '')[:12]} | `{tw[:52]}` | "
+                             f"{r['sizeMB']:.0f}MB | {r['downloads']:,} | {r['likes']:,} | {r['rating']} |")
+              return "\n".join(out)
+
+          md = [f"# Civitai LoRA 榜单", "",
+                f"生成时间：{time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime())}  ",
+                f"底模：{', '.join(BASES)}  | 排序：{', '.join(SORTS)}  | NSFW：{NSFW}  | 共 {len(rows)} 条", ""]
+          for b in BASES:
+              for sb in SORTS:
+                  sel = [r for r in rows if r["queryBase"] == b and r["querySort"] == sb]
+                  if not sel:
+                      continue
+                  sel.sort(key=lambda x: x["downloads"], reverse=True)
+                  md += [f"## {b} — {sb}（{len(sel)} 个）", "", md_table(sel), ""]
+          total_gb = sum(r["sizeMB"] for r in rows) / 1024
+          uniq = {r["id"] for r in rows}
+          md += ["---", "", f"去重后 **{len(uniq)}** 个模型，若全部下载共 **{total_gb:.1f} GB**。",
+                 f"流量提醒：走 VPS 代理时上行+下行双向计数，实际消耗约 **{total_gb*2:.0f} GB**。", ""]
+          with open("data/report.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(md))
+
+          print(f"\nTOTAL rows={len(rows)} unique_models={len(uniq)} size={total_gb:.1f} GB")
+          PYEOF
+
+      - name: Show summary
+        run: |
+          echo "### 抓取结果" >> "$GITHUB_STEP_SUMMARY"
+          python -c "import json;d=json.load(open('data/models.json'));print('models:',d['count']);print('bases resolved:',d['resolvedBaseModels'])" >> "$GITHUB_STEP_SUMMARY"
+          head -40 data/report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: civitai-rank
+          path: |
+            data/models.json
+            data/report.md
+          retention-days: 30
+
+      - name: Commit results back (so 国内 raw.githubusercontent 能直接取)
+        run: |
+          git config user.name "civitai-rank-bot"
+          git config user.email "bot@localhost"
+          git add -f data/models.json data/report.md
+          git commit -m "rank: $(date -u +%F' '%H:%M) UTC" || echo "nothing to commit"
+          git push origin HEAD:${{ github.ref_name }}
